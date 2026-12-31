@@ -326,12 +326,14 @@ class OVSubNetwork:
         if f16_kv:
             model = kv_f16(model)
         compiled = core.compile_model(model, device, config or {})
+        self.compiled, self.device = compiled, device
         self.request = compiled.create_infer_request()
         # names are taken from the original model: a compiled model may report a different tensor name for a port
         self.index = {port.any_name: i for i, port in enumerate(model.inputs)}
         self.compiled_names = [port.any_name for port in compiled.inputs]
         self.types = [port.get_element_type().to_dtype() for port in compiled.inputs]
         self.out_names = [port.any_name for port in model.outputs]
+        self.compiled_out_names = [port.any_name for port in compiled.outputs]
         self.context = core.get_default_context(device) if device.startswith("GPU") else None
         self.ms = []
 
@@ -349,13 +351,25 @@ class OVSubNetwork:
         else:
             self.request.set_input_tensor(i, tensor)
 
-    def run(self, feeds):
+    def bind_device_output(self, out_name, consumer, in_name):
+        """Write `out_name` into a device tensor and give `consumer` its own device tensor for `in_name`.
+        Returns (src, dst); `dst.copy_from(src)` moves the data on the GPU without a host round trip."""
+        port = self.compiled.outputs[self.out_names.index(out_name)]
+        src = self.context.create_tensor(port.get_element_type(), port.get_shape(), {})
+        self.request.set_tensor(self.compiled_out_names[self.out_names.index(out_name)], src)
+        dst = consumer.context.create_tensor(port.get_element_type(), port.get_shape(), {})
+        consumer.request.set_tensor(consumer.compiled_names[consumer.index[in_name]], dst)
+        return src, dst
+
+    def run(self, feeds, skip=()):
         for name, x in feeds.items():
             self.set(name, x)
         start = time.perf_counter()
-        self.request.infer()
+        # infer() would read every output back to the host, including device-resident KV outputs
+        self.request.start_async()
+        self.request.wait()
         self.ms.append((time.perf_counter() - start) * 1000)
-        return {n: torch.from_numpy(self.request.get_output_tensor(i).data) for i, n in enumerate(self.out_names)}
+        return {n: torch.from_numpy(self.request.get_output_tensor(i).data) for i, n in enumerate(self.out_names) if n not in skip}
 
 
 class OVHumanWAMPipeline:
@@ -381,6 +395,20 @@ class OVHumanWAMPipeline:
     def _install(self, video_seq_len, meta, device_kv):
         model, nets, state = self.model, self.nets, {}
         num_layers = model.mot.num_layers
+        head = nets["head"]
+        # KV caches stay on the GPU when the producers and the head share one GPU: one device-to-device copy per sample
+        gpu_kv = device_kv and head.context is not None and nets["trunk"].device == nets["head_cache"].device == head.device
+        copies, kv_outputs = {"trunk": [], "head_cache": []}, set()
+        if gpu_kv:
+            for i in range(num_layers):
+                for kv in ("k", "v"):
+                    copies["trunk"].append(nets["trunk"].bind_device_output(f"{kv}_{i}", head, f"video_{kv}_{i}"))
+                    copies["head_cache"].append(nets["head_cache"].bind_device_output(f"cross_{kv}_{i}", head, f"cross_{kv}_{i}"))
+                    kv_outputs |= {f"{kv}_{i}", f"cross_{kv}_{i}"}
+
+        def copy_kv(sub):
+            for src, dst in copies[sub]:
+                dst.copy_from(src)
 
         model._encode_input_image_latents_tensor = lambda input_image, tiled=False: nets["vae"].run({"input_image": input_image})["latents"]
 
@@ -390,23 +418,23 @@ class OVHumanWAMPipeline:
             return {"tokens": torch.empty(1, video_seq_len, 0), "meta": meta, "freqs": None, "t_mod": None, "context": None, "context_mask": None}
 
         def prefill(**kw):
-            out = nets["trunk"].run({**state["trunk_in"], "video_attention_mask": kw["video_attention_mask"]})
-            return [{"k": out[f"k_{i}"], "v": out[f"v_{i}"]} for i in range(num_layers)]
+            out = nets["trunk"].run({**state["trunk_in"], "video_attention_mask": kw["video_attention_mask"]}, kv_outputs)
+            copy_kv("trunk")
+            return [{"k": out.get(f"k_{i}"), "v": out.get(f"v_{i}")} for i in range(num_layers)]
 
         def text_embedding(context):
-            out = nets["head_cache"].run({"context": context})
-            state["cross"] = [(out[f"cross_k_{i}"], out[f"cross_v_{i}"]) for i in range(num_layers)]
+            out = nets["head_cache"].run({"context": context}, kv_outputs)
+            copy_kv("head_cache")
+            state["cross"] = [(out.get(f"cross_k_{i}"), out.get(f"cross_v_{i}")) for i in range(num_layers)]
             return out["ctx_emb"]
-
-        head = nets["head"]
 
         def step(**kw):
             if state.get("video_kv") is not kw["video_kv_cache"]:
                 state["video_kv"] = kw["video_kv_cache"]
-                for i, c in enumerate(kw["video_kv_cache"]):
+                for i, c in enumerate([] if gpu_kv else kw["video_kv_cache"]):
                     head.set(f"video_k_{i}", c["k"], device_kv)
                     head.set(f"video_v_{i}", c["v"], device_kv)
-                for i, (k, v) in enumerate(kw["cross_attn_kv_cache"]):
+                for i, (k, v) in enumerate([] if gpu_kv else kw["cross_attn_kv_cache"]):
                     head.set(f"cross_k_{i}", k, device_kv)
                     head.set(f"cross_v_{i}", v, device_kv)
                 for name in ("context", "context_mask", "attention_mask", "context_embedding_cache"):
